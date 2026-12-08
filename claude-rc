@@ -1,0 +1,223 @@
+#!/bin/zsh -f
+# claude-rc：用 launchd 讓 `claude remote-control` 在指定目錄常駐（掛掉自動重啟、登入後自動啟動）
+set -u
+
+USERNAME_SLUG=${$(id -un)//[^A-Za-z0-9_-]/_}
+PREFIX=com.$USERNAME_SLUG.claude-rc
+AGENTS=$HOME/Library/LaunchAgents
+LOGS=$HOME/Library/Logs/claude-rc
+DOMAIN=gui/$(id -u)
+CLAUDE=$HOME/.local/bin/claude
+[[ -x $CLAUDE ]] || CLAUDE=${commands[claude]:-$CLAUDE}
+
+die() { print -u2 -r -- "claude-rc: $*"; exit 1 }
+
+usage() {
+  cat <<'EOF'
+用法：
+  claude-rc up [目錄] [--name 名稱]   啟用並設為登入後自動啟動（重跑會更新設定）
+  claude-rc down [目錄]               停止並取消自動啟動
+  claude-rc restart [目錄]            重啟，接回約 4 小時內的 session
+  claude-rc ls                        列出所有專案與狀態
+  claude-rc logs [目錄]               追蹤日誌（Ctrl+C 離開）
+目錄省略時為目前目錄。
+
+常駐單一舊對話（本機 session id，格式為 UUID）：
+  claude-rc resume <id> [--name 名稱]  在背景接續這段對話，並開啟 Remote Control
+  claude-rc attach <id>               看它的畫面（Ctrl+A 再按 D 離開，不會停止）
+  claude-rc restart|down <id>         重啟／停用（對話紀錄會保留）
+EOF
+}
+
+# 由目錄算出 LABEL / PLIST / LOG；雜湊避免同名專案互撞
+resolve() {
+  SID=
+  if [[ ${1:l} =~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' ]]; then
+    SID=${1:l} DIR="session $SID" LABEL=$PREFIX.session-$SID
+    PLIST=$AGENTS/$LABEL.plist LOG=$LOGS/session-$SID.log
+    return
+  fi
+  DIR=${1:A}
+  local slug=${${DIR:t}//[^A-Za-z0-9_-]/_}
+  local hash=$(print -rn -- "$DIR" | /usr/bin/shasum | cut -c1-8)
+  LABEL=$PREFIX.$slug-$hash
+  PLIST=$AGENTS/$LABEL.plist
+  LOG=$LOGS/$slug-$hash.log
+}
+
+loaded() { launchctl print $DOMAIN/$1 >/dev/null 2>&1 }
+pid_of() { launchctl print $DOMAIN/$1 2>/dev/null | awk '$1=="pid" && $2=="=" {print $3; exit}' }
+
+stop_job() {
+  loaded $LABEL || return 0
+  launchctl bootout $DOMAIN/$LABEL 2>/dev/null
+  local i
+  for i in {1..60}; do
+    # 對話模式要等 claude 真的結束，避免新舊兩份同時寫同一段對話
+    loaded $LABEL || [[ -n $SID && -n $(pgrep -f -- "--resume $SID") ]] || return 0
+    sleep 0.5
+  done
+  die "停止逾時：$LABEL"
+}
+
+start_job() {
+  launchctl bootstrap $DOMAIN "$PLIST" || die "launchd 載入失敗：$PLIST"
+  sleep 8
+  local pid=$(pid_of $LABEL)
+  if [[ -z $pid ]]; then
+    print -u2 "啟動後就結束了（launchd 會持續重試），最近日誌："
+    tail -n 15 "$LOG" >&2
+    exit 1
+  fi
+  print -r -- "執行中：$DIR（PID $pid）"
+}
+
+# 唯讀檢查：目錄本身或任一上層已被信任
+trusted() {
+  /usr/bin/python3 -I - "$DIR" <<'EOF'
+import json, os, sys
+from pathlib import Path
+try:
+    projects = json.load(open(os.path.expanduser("~/.claude.json"))).get("projects", {})
+except (OSError, ValueError):
+    sys.exit(1)
+d = Path(sys.argv[1])
+sys.exit(not any(projects.get(str(p), {}).get("hasTrustDialogAccepted") for p in [d, *d.parents]))
+EOF
+}
+
+# 同目錄若有第二個 server，session 停止後不會被保留
+other_server() {
+  local p
+  for p in $(pgrep -f 'claude remote-control'); do
+    [[ $(/usr/sbin/lsof -a -p $p -d cwd -Fn 2>/dev/null | sed -n 's/^n//p') == "$DIR" ]] && { print $p; return 0 }
+  done
+  return 1
+}
+
+# 從對話紀錄找出當初啟動的目錄（claude --resume 必須在同一個目錄執行）
+session_dir() {
+  /usr/bin/python3 -I - "$SID" <<'EOF'
+import glob, json, os, re, sys
+for f in glob.glob(os.path.expanduser(f"~/.claude/projects/*/{sys.argv[1]}.jsonl")):
+    folder = os.path.basename(os.path.dirname(f))
+    for line in open(f, errors="replace"):
+        try:
+            cwd = json.loads(line).get("cwd")
+        except (ValueError, AttributeError):
+            continue
+        if cwd and re.sub(r"[^A-Za-z0-9]", "-", cwd) == folder:
+            print(cwd)
+            sys.exit()
+sys.exit(1)
+EOF
+}
+
+# 同一段對話不能同時開兩份
+session_running() {
+  "$CLAUDE" agents --json 2>/dev/null | /usr/bin/python3 -I -c '
+import json, sys
+sys.exit(not any(x.get("sessionId") == sys.argv[1] for x in json.load(sys.stdin)))' "$SID"
+}
+
+write_plist() {
+  mkdir -p "$AGENTS" "$LOGS"
+  /usr/bin/python3 -I - "$PLIST" "$LABEL" "$DIR" "$NAME" "$LOG" "$CLAUDE" "$PATH" "$SID" "${LANG:-zh_TW.UTF-8}" <<'EOF'
+import plistlib, sys
+out, label, cwd, name, log, claude, path, sid, lang = sys.argv[1:]
+args = [claude, "remote-control", "--name", name, "--spawn", "same-dir"]
+env = {"PATH": path, "LANG": lang}
+if sid:  # 互動式 session 需要終端機，用 screen 提供
+    args = ["/usr/bin/screen", "-D", "-m", "-S", f"rc-{sid}", claude, "--resume", sid, "--remote-control", name]
+    env["TERM"] = "xterm-256color"
+with open(out, "wb") as f:
+    plistlib.dump({
+        "Label": label,
+        "ProgramArguments": args,
+        "WorkingDirectory": cwd,
+        "EnvironmentVariables": env,
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "ThrottleInterval": 30,
+        "StandardOutPath": log,
+        "StandardErrorPath": log,
+    }, f)
+EOF
+}
+
+cmd=${1:-help}
+(( $# )) && shift
+TARGET=$PWD NAME=
+while (( $# )); do
+  case $1 in
+    --name) [[ -n ${2:-} ]] || die "--name 需要名稱"; NAME=$2; shift 2 ;;
+    -*) die "不認得的選項：$1" ;;
+    *) TARGET=$1; shift ;;
+  esac
+done
+resolve "$TARGET"
+
+case $cmd in
+  resume)
+    [[ -n $SID ]] || die "請給本機 session id（UUID）。session_ 開頭的是雲端 id，不能用在這裡"
+    DIR=$(session_dir) || die "本機找不到這段對話，或紀錄裡沒有可用的目錄：$SID"
+    [[ -d $DIR ]] || die "當初的目錄已不存在：$DIR"
+    [[ $DIR != ${HOME:A} ]] || die "不支援家目錄的對話（Claude 不會保存家目錄的信任）"
+    trusted || die "目錄尚未信任，請先執行：claude-rc up ${(q)DIR}"
+    : ${NAME:=${DIR:t}-${SID[1,8]}}
+    stop_job
+    session_running && die "這段對話正在別處執行，請先關掉它"
+    write_plist || die "寫入 plist 失敗"
+    start_job
+    print -r -- "若遠端沒出現「$NAME」，執行 claude-rc attach $SID 看是否有提示在等回答"
+    ;;
+  attach)
+    [[ -n $SID ]] || die "attach 只能用在 session id"
+    exec /usr/bin/screen -x "rc-$SID"
+    ;;
+  up)
+    [[ -z $SID ]] || die "session id 請用：claude-rc resume $SID"
+    [[ -d $DIR ]] || die "目錄不存在：$DIR"
+    [[ $DIR != ${HOME:A} ]] || die "不支援家目錄（Claude 不會保存家目錄的信任），請指定專案目錄"
+    [[ -x $CLAUDE ]] || die "找不到 $CLAUDE"
+    : ${NAME:=${DIR:t}}
+    if ! trusted; then
+      [[ -t 0 && -t 1 ]] || die "目錄尚未信任，請在終端機執行：claude-rc up ${(q)DIR}"
+      print "這個目錄尚未信任。請回答 y，看到連線成功後按 Ctrl+C，就會轉到背景執行。"
+      trap ':' INT
+      (cd "$DIR" && "$CLAUDE" remote-control --name "$NAME" --spawn same-dir)
+      trap - INT
+      trusted || die "目錄仍未信任，已取消"
+    fi
+    stop_job
+    p=$(other_server) && die "這個目錄已有另一個 claude remote-control（PID $p），請先關掉它"
+    write_plist || die "寫入 plist 失敗"
+    start_job
+    ;;
+  down)
+    [[ -f $PLIST ]] || loaded $LABEL || die "這個目錄沒有啟用：$DIR"
+    stop_job
+    rm -f "$PLIST"
+    print -r -- "已停用：$DIR"
+    ;;
+  restart)
+    [[ -f $PLIST ]] || die "這個目錄沒有啟用：$DIR"
+    stop_job
+    start_job
+    ;;
+  ls)
+    found=0
+    for f in $AGENTS/$PREFIX.*.plist(N); do
+      found=1
+      pid=$(pid_of ${f:t:r})
+      print -r -- "${${pid:+執行中 PID $pid}:-未執行}  $(plutil -extract WorkingDirectory raw "$f")${${(M)f:#*.session-*}:+  對話 ${${f:t:r}#*.session-}}"
+    done
+    (( found )) || print "尚未啟用任何專案"
+    ;;
+  logs)
+    [[ -f $LOG ]] || die "沒有日誌：$DIR"
+    tail -n 50 -f "$LOG"
+    ;;
+  help|-h|--help) usage ;;
+  *) usage >&2; exit 1 ;;
+esac
