@@ -17,7 +17,7 @@
 - Xcode Command Line Tools，沒有的話執行 `xcode-select --install`
 
 ```bash
-git clone <這個 repo 的網址> ~/claude-rc
+git clone https://github.com/VagrantPi/claude-rc.git ~/claude-rc
 cd ~/claude-rc
 ./install.sh
 ```
